@@ -26,6 +26,7 @@ class Watch:
     periods: list | None = None
     alerted: int | None = None
     alert_start: int | None = None
+    language: str = "en"
 
     def update(self, periods, now):
         """Advance the baseline and return whether this change merits an alert."""
@@ -80,18 +81,25 @@ class WatchStore:
             CREATE TABLE IF NOT EXISTS watches (
                 chat INTEGER PRIMARY KEY, lat REAL NOT NULL, lon REAL NOT NULL,
                 expires INTEGER NOT NULL, observed INTEGER, periods TEXT, alerted INTEGER,
-                alert_start INTEGER
+                alert_start INTEGER, language TEXT NOT NULL DEFAULT 'en'
             )
         """)
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(watches)")}
+        if "language" not in columns:
+            self.db.execute("ALTER TABLE watches ADD COLUMN language TEXT NOT NULL DEFAULT 'en'")
 
     def get(self, chat, now):
-        row = self.db.execute("SELECT * FROM watches WHERE chat = ?", (chat,)).fetchone()
+        row = self.db.execute("""
+            SELECT chat, lat, lon, expires, observed, periods, alerted, alert_start, language
+            FROM watches WHERE chat = ?
+        """, (chat,)).fetchone()
         if row is None:
             return None
-        chat, lat, lon, expires, observed, periods, alerted, alert_start = row
+        chat, lat, lon, expires, observed, periods, alerted, alert_start, language = row
         try:
             valid = (-90 <= lat <= 90 and -180 <= lon <= 180
                      and lat == round(lat, 2) and lon == round(lon, 2)
+                     and language in ("en", "ru")
                      and type(expires) is int and now < expires <= now + WATCH_LENGTH
                      and ((alerted is None and alert_start is None)
                           or (type(alerted) is int and alerted <= now and type(alert_start) is int))
@@ -110,19 +118,22 @@ class WatchStore:
         if not valid:
             self.remove(chat)
             return None
-        return Watch(chat, lat, lon, expires, observed, baseline, alerted, alert_start)
+        return Watch(chat, lat, lon, expires, observed, baseline, alerted, alert_start, language)
 
     def save(self, watch):
         periods = None if watch.periods is None else json.dumps(watch.periods, separators=(",", ":"))
         with self.db:
             self.db.execute("""
-                INSERT INTO watches VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO watches (
+                    chat, lat, lon, expires, observed, periods, alerted, alert_start, language
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chat) DO UPDATE SET
                     lat = excluded.lat, lon = excluded.lon, expires = excluded.expires,
                     observed = excluded.observed, periods = excluded.periods,
-                    alerted = excluded.alerted, alert_start = excluded.alert_start
+                    alerted = excluded.alerted, alert_start = excluded.alert_start,
+                    language = excluded.language
             """, (watch.chat, watch.lat, watch.lon, watch.expires,
-                   watch.observed, periods, watch.alerted, watch.alert_start))
+                   watch.observed, periods, watch.alerted, watch.alert_start, watch.language))
 
     def remove(self, chat):
         with self.db:

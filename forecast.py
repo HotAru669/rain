@@ -1,24 +1,35 @@
-"""Forecast retrieval and hourly rain-window interpretation."""
+"""Open-Meteo retrieval and local-day precipitation interpretation."""
 
 import json
 import math
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta
 from http.client import HTTPException
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from i18n import format_date, language as normalize_language, text
+
 FORECAST_TIMEOUT = 8
 HOUR = 3600
 HORIZON = 24 * HOUR
-SOURCE = (
-    "Hourly forecast adapted from Open-Meteo (https://open-meteo.com/). "
-    "Timing can change. Use official warnings for emergencies."
-)
 
 
 class ServiceError(Exception):
     """A sanitized service failure safe to handle without logging its cause."""
+
+
+@dataclass(frozen=True)
+class ForecastReport:
+    zone: ZoneInfo
+    day: date
+    total_mm: float
+    liquid_mm: float
+    snowfall_cm: float
+    kind: str
+    periods: tuple
+    watch_periods: tuple
 
 
 def fetch_json(url, timeout, data=None):
@@ -38,64 +49,143 @@ def fetch_json(url, timeout, data=None):
 def coordinates(location):
     lat, lon = location.get("latitude"), location.get("longitude")
     if (type(lat) not in (float, int) or type(lon) not in (float, int)
+            or not math.isfinite(lat) or not math.isfinite(lon)
             or not -90 <= lat <= 90 or not -180 <= lon <= 180):
         raise ValueError
     return round(lat, 2) or 0.0, round(lon, 2) or 0.0
 
 
+def _number(value):
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def _windows(times, values, now, limit, wet):
+    """Build contiguous hourly windows, capped at the requested local-day/horizon end."""
+    periods = []
+    for index, start in enumerate(times):
+        end = start + HOUR
+        if end <= now or start >= limit:
+            continue
+        if not wet(values, index):
+            continue
+        capped_end = min(end, limit)
+        if periods and periods[-1][1] == start:
+            periods[-1] = (periods[-1][0], capped_end)
+        else:
+            periods.append((start, capped_end))
+    return tuple(periods)
+
+
 def get_forecast(lat, lon, now, request=fetch_json):
+    """Return a complete local-day report and a separate near-term rain-watch baseline."""
     query = urlencode({
         "latitude": f"{lat:.2f}", "longitude": f"{lon:.2f}",
-        "hourly": "rain,showers", "timezone": "auto", "timeformat": "unixtime",
-        "forecast_hours": 26, "cell_selection": "nearest",
+        "hourly": "precipitation,rain,showers,snowfall",
+        "timezone": "auto", "timeformat": "unixtime",
+        # Three local days also cover a 24-hour watch across a 23-hour DST day.
+        "forecast_days": 3, "cell_selection": "nearest",
     })
     payload = request("https://api.open-meteo.com/v1/forecast?" + query, FORECAST_TIMEOUT)
     try:
         zone = ZoneInfo(payload["timezone"])
         hourly = payload["hourly"]
-        times, rain, showers = [hourly[key] for key in ("time", "rain", "showers")]
-        if any(not isinstance(series, list) for series in (times, rain, showers)):
+        keys = ("time", "precipitation", "rain", "showers", "snowfall")
+        series = [hourly[key] for key in keys]
+        if any(not isinstance(values, list) for values in series):
             raise ValueError
+        size = len(series[0])
+        if size == 0 or any(len(values) != size for values in series):
+            raise ValueError
+        times, precipitation, rain, showers, snowfall = series
         if any(type(end) is not int for end in times):
             raise ValueError
         if any(right - left != HOUR for left, right in zip(times, times[1:])):
             raise ValueError
-
-        periods = []
-        covered_until = now
-        for end, rain_mm, showers_mm in zip(times, rain, showers, strict=True):
-            start = end - HOUR
-            if end <= now or start >= now + HORIZON:
-                continue
-            if start > covered_until:
-                raise ValueError
-            if any(type(mm) not in (int, float) or not 0 <= mm < math.inf
-                   for mm in (rain_mm, showers_mm)):
-                raise ValueError
-            covered_until = end
-            if rain_mm or showers_mm:
-                capped_end = min(end, now + HORIZON)
-                if periods and periods[-1][1] == start:
-                    periods[-1] = (periods[-1][0], capped_end)
-                else:
-                    periods.append((start, capped_end))
-        if covered_until < now + HORIZON:
+        if any(not _number(value) for values in series[1:] for value in values):
             raise ValueError
-        return zone, periods
-    except (KeyError, TypeError, ValueError, ZoneInfoNotFoundError):
+
+        current = datetime.fromtimestamp(now, zone)
+        day = current.date()
+        day_start = int(datetime.combine(day, time.min, tzinfo=zone).timestamp())
+        day_end = int(datetime.combine(day + timedelta(days=1), time.min, tzinfo=zone).timestamp())
+        expected = list(range(day_start, day_end, HOUR))
+        day_indices = [index for index, start in enumerate(times) if day_start <= start < day_end]
+        if [times[index] for index in day_indices] != expected:
+            raise ValueError
+        # Reject stale or truncated responses rather than turning absent data into zero.
+        if times[0] > now or times[-1] + HOUR < now + HORIZON:
+            raise ValueError
+
+        total_mm = sum(precipitation[index] for index in day_indices)
+        liquid_mm = sum(rain[index] + showers[index] for index in day_indices)
+        snowfall_cm = sum(snowfall[index] for index in day_indices)
+        has_liquid = liquid_mm > 0
+        has_snow = snowfall_cm > 0
+        if has_liquid and has_snow:
+            kind = "mixed"
+        elif has_snow:
+            kind = "snow"
+        elif total_mm > 0 or has_liquid:
+            kind = "rain"
+        else:
+            kind = "none"
+
+        values = (precipitation, rain, showers, snowfall)
+        periods = _windows(
+            times, values, now, day_end,
+            lambda arrays, index: arrays[0][index] > 0,
+        )
+        watch_periods = _windows(
+            times, values, now, now + HORIZON,
+            lambda arrays, index: arrays[1][index] > 0 or arrays[2][index] > 0,
+        )
+        return ForecastReport(
+            zone, day, total_mm, liquid_mm, snowfall_cm, kind, periods, watch_periods,
+        )
+    except (KeyError, TypeError, ValueError, OverflowError, ZoneInfoNotFoundError):
         raise ServiceError from None
 
 
-def local_time(timestamp, zone):
-    return datetime.fromtimestamp(timestamp, zone).strftime("%d %b %H:%M %Z")
+def local_time(timestamp, zone, lang="en"):
+    value = datetime.fromtimestamp(timestamp, zone)
+    return f"{format_date(value.date(), lang)} {value:%H:%M %Z}"
 
 
-def forecast_message(zone, periods, now, *, alert=False):
-    if not periods:
-        summary = f"No rain forecast in the next 24 hours (through {local_time(now + HORIZON, zone)})."
+def _amount(value, lang):
+    if 0 < value < 0.01:
+        result = "<0.01"
     else:
-        start, end = periods[0]
-        label = "Rain watch update" if alert else "Next rain window in the next 24 hours"
-        start_label = "now" if start <= now else local_time(start, zone)
-        summary = f"{label}: {start_label} to {local_time(end, zone)} local time."
-    return f"{summary}\n\n{SOURCE}"
+        result = f"{value:.2f}".rstrip("0").rstrip(".")
+    return result.replace(".", ",") if lang == "ru" else result
+
+
+def forecast_message(report, now, lang="en"):
+    """Format local today, including elapsed hours and distinct mm/cm units."""
+    lang = normalize_language(lang)
+    date_label = format_date(report.day, lang)
+    if report.kind == "none":
+        lines = [text(lang, "none", date=date_label)]
+    else:
+        lines = [
+            text(lang, "daily_type", date=date_label, kind=text(lang, "kind_" + report.kind)),
+            text(lang, "daily_total", amount=_amount(report.total_mm, lang)),
+        ]
+        if report.kind in ("snow", "mixed"):
+            lines.append(text(lang, "fresh_snow", amount=_amount(report.snowfall_cm, lang)))
+        lines.append(text(lang, "includes_past"))
+        if report.periods:
+            start, end = report.periods[0]
+            start_label = text(lang, "now") if start <= now else local_time(start, report.zone, lang)
+            lines.append(text(lang, "daily_window", start=start_label,
+                              end=local_time(end, report.zone, lang)))
+    return "\n".join(lines) + "\n\n" + text(lang, "source")
+
+
+def watch_alert_message(zone, periods, now, lang="en"):
+    lang = normalize_language(lang)
+    if not periods:
+        raise ValueError("A watch alert requires a rain window")
+    start, end = periods[0]
+    start_label = text(lang, "now") if start <= now else local_time(start, zone, lang)
+    return (text(lang, "watch_alert", start=start_label, end=local_time(end, zone, lang))
+            + "\n\n" + text(lang, "source"))

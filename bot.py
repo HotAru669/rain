@@ -2,43 +2,46 @@
 
 import json
 import os
+import secrets
 import sys
 import time
 from collections import deque
 from pathlib import Path
 
-from forecast import ServiceError, coordinates, fetch_json, forecast_message, get_forecast, local_time
+from cities import search_cities, starter_cities
+from forecast import (
+    ServiceError, coordinates, fetch_json, forecast_message, get_forecast,
+    local_time, watch_alert_message,
+)
+from i18n import button, language, text
 from watch import CHECK_INTERVAL, WATCH_LENGTH, Watch, WatchStore
 
-FORECAST_BUTTON = "Дождливо или чисто"
-WATCH_LOCATION_BUTTON = "Share location for 12-hour watch"
-WATCH_BUTTON = "Watch for rain for 12 hours"
-STOP_BUTTON = "Stop rain watch"
 MAX_MESSAGE_AGE = 5 * 60
-UNAVAILABLE = "The forecast is temporarily unavailable. You can share your location again to retry."
-PRIVACY = (
-    "Raining or Not is an independent portfolio project. Sharing your current location is optional. "
-    "For a one-time forecast, I send only coordinates rounded to two decimals to Open-Meteo "
-    "and keep no location history. Telegram handles the location message under its policies "
-    "(https://telegram.org/privacy). This bot does not sell location data. "
-    "Forecasts are informational and can change. Use official warnings for emergencies."
-)
-WATCH_NOTICE = (
-    "To start the optional 12-hour watch, tap Share location for 12-hour watch. "
-    "I keep your coordinates rounded to two decimals, your chat ID, the expiry and recent "
-    "forecast comparison data for the active watch. I send the rounded point to Open-Meteo "
-    "about every 30 minutes and may message you if new or earlier rain is within 3 hours. "
-    "The watch expires after 12 hours. Tap Stop rain watch or send /stop to end it and "
-    "delete the bot's watch record. If you cancel location sharing, no watch starts."
-)
+LEGACY_FORECAST_BUTTON = "Дождливо или чисто"
+FORECAST_BUTTON = button("en", "forecast_button")
+WATCH_LOCATION_BUTTON = button("en", "watch_location_button")
+WATCH_BUTTON = button("en", "watch_button")
+STOP_BUTTON = button("en", "stop_button")
 
 
-def keyboard(*, watch_setup=False):
-    label = WATCH_LOCATION_BUTTON if watch_setup else FORECAST_BUTTON
-    rows = [[{"text": label, "request_location": True}]]
-    if not watch_setup:
-        rows.append([{"text": WATCH_BUTTON}])
-    rows.append([{"text": STOP_BUTTON}])
+def _buttons(key):
+    values = [button(lang, key) for lang in ("en", "ru")]
+    if key == "forecast_button":
+        values.append(LEGACY_FORECAST_BUTTON)
+    return set(values)
+
+
+def keyboard(lang="en", *, watch_setup=False):
+    lang = language(lang)
+    if watch_setup:
+        rows = [[{"text": button(lang, "watch_location_button"), "request_location": True}]]
+    else:
+        # The two one-time choices have equal prominence and work independently.
+        rows = [[
+            {"text": button(lang, "forecast_button"), "request_location": True},
+            {"text": button(lang, "city_button")},
+        ], [{"text": button(lang, "watch_button")}]]
+    rows.append([{"text": button(lang, "stop_button")}])
     return {"keyboard": rows, "resize_keyboard": True}
 
 
@@ -60,7 +63,8 @@ class Telegram:
 
     def updates(self, offset, wait):
         result = self.call("getUpdates", {
-            "offset": offset, "timeout": wait, "allowed_updates": ["message"],
+            "offset": offset, "timeout": wait,
+            "allowed_updates": ["message", "callback_query"],
         }, timeout=wait + 5)
         if not isinstance(result, list):
             raise ServiceError
@@ -72,13 +76,22 @@ class Telegram:
             params["reply_markup"] = markup
         self.call("sendMessage", params)
 
+    def answer(self, callback_id, message=""):
+        params = {"callback_query_id": callback_id}
+        if message:
+            params["text"] = message
+        self.call("answerCallbackQuery", params)
+
 
 class RainBot:
-    def __init__(self, telegram, store, forecast=get_forecast, clock=time.time):
+    def __init__(self, telegram, store, forecast=get_forecast, clock=time.time,
+                 geocode=search_cities):
         self.telegram = telegram
         self.store = store
         self.forecast = forecast
+        self.geocode = geocode
         self.clock = clock
+        # City choices and watch consent are ephemeral and never written to SQLite.
         self.pending = {}
         self.due = deque()
         self.next_scan = 0
@@ -86,21 +99,122 @@ class RainBot:
     def now(self):
         return int(self.clock())
 
-    def send(self, chat, text, markup=None):
+    def send(self, chat, message, markup=None):
         try:
-            self.telegram.send(chat, text, markup)
+            self.telegram.send(chat, message, markup)
             return True
         except ServiceError:
             print("Telegram reply failed.", file=sys.stderr)
             return False
 
-    def start(self, chat, prefix=""):
+    def answer(self, callback_id, message=""):
+        try:
+            self.telegram.answer(callback_id, message)
+            return True
+        except ServiceError:
+            print("Telegram callback answer failed.", file=sys.stderr)
+            return False
+
+    def start(self, chat, lang="en", prefix=""):
+        lang = language(lang)
         self.pending.pop(chat, None)
-        self.send(chat, prefix + PRIVACY + f"\n\nTap {FORECAST_BUTTON} to share your location and check the next 24 hours.",
-                  keyboard())
+        hint = text(lang, "start_hint", forecast=button(lang, "forecast_button"),
+                    city=button(lang, "city_button"))
+        self.send(chat, prefix + text(lang, "privacy") + "\n\n" + hint, keyboard(lang))
+
+    def city_markup(self, state, lang):
+        return {"inline_keyboard": [[{
+            "text": city.label(lang),
+            "callback_data": f"city:{state['token']}:{index}",
+        }] for index, city in enumerate(state["candidates"])]}
+
+    def begin_city(self, chat, lang):
+        lang = language(lang)
+        state = {
+            "kind": "city", "token": secrets.token_hex(6),
+            "expires": self.now() + MAX_MESSAGE_AGE,
+            "candidates": starter_cities(lang),
+        }
+        if self.send(chat, text(lang, "city_prompt"), self.city_markup(state, lang)):
+            self.pending[chat] = state
+
+    def city_search(self, chat, query, lang):
+        lang = language(lang)
+        previous = self.pending.get(chat)
+        try:
+            candidates = self.geocode(query, lang)
+        except ServiceError:
+            markup = (self.city_markup(previous, lang)
+                      if previous and previous.get("kind") == "city"
+                      and previous.get("expires", 0) > self.now() else keyboard(lang))
+            self.send(chat, text(lang, "city_unavailable"), markup)
+            return
+        if not candidates:
+            markup = (self.city_markup(previous, lang)
+                      if previous and previous.get("kind") == "city" else keyboard(lang))
+            self.send(chat, text(lang, "city_empty"), markup)
+            return
+        state = {
+            "kind": "city", "token": secrets.token_hex(6),
+            "expires": self.now() + MAX_MESSAGE_AGE, "candidates": candidates[:5],
+        }
+        if self.send(chat, text(lang, "city_results"), self.city_markup(state, lang)):
+            self.pending[chat] = state
+
+    def one_time_city(self, chat, city, lang):
+        now = self.now()
+        try:
+            report = self.forecast(city.lat, city.lon, now)
+        except ServiceError:
+            self.send(chat, text(lang, "forecast_unavailable"), keyboard(lang))
+            return
+        self.send(chat, forecast_message(report, now, lang), keyboard(lang))
+
+    def handle_callback(self, callback):
+        if not isinstance(callback, dict):
+            return
+        callback_id = callback.get("id")
+        data = callback.get("data")
+        user = callback.get("from")
+        message = callback.get("message")
+        if (not isinstance(callback_id, str) or not isinstance(data, str)
+                or not isinstance(message, dict)):
+            return
+        chat_info = message.get("chat")
+        if not isinstance(chat_info, dict) or chat_info.get("type") != "private":
+            return
+        chat = chat_info.get("id")
+        if type(chat) is not int or not 0 < chat < 2**52:
+            return
+        lang = language(user.get("language_code") if isinstance(user, dict) else None)
+        now = self.now()
+        self.store.purge(now)
+        state = self.pending.get(chat)
+        selected = None
+        try:
+            prefix, token, raw_index = data.split(":", 2)
+            index = int(raw_index)
+            if (prefix == "city" and state and state.get("kind") == "city"
+                    and state.get("expires", 0) > now and state.get("token") == token
+                    and 0 <= index < len(state["candidates"])):
+                selected = state["candidates"][index]
+        except (ValueError, TypeError):
+            pass
+        if selected is None:
+            expired = text(lang, "city_expired", city=button(lang, "city_button"))
+            self.answer(callback_id, expired)
+            self.send(chat, expired, keyboard(lang))
+            return
+
+        self.pending.pop(chat, None)
+        self.answer(callback_id, text(lang, "city_selected"))
+        self.one_time_city(chat, selected, lang)
 
     def handle(self, update):
         if not isinstance(update, dict):
+            return
+        if "callback_query" in update:
+            self.handle_callback(update["callback_query"])
             return
         message = update.get("message")
         if not isinstance(message, dict):
@@ -112,39 +226,53 @@ class RainBot:
         if type(chat) is not int or not 0 < chat < 2**52 or type(sent) is not int:
             return
 
+        user = message.get("from")
+        lang = language(user.get("language_code") if isinstance(user, dict) else None)
         now = self.now()
         self.store.purge(now)
         fresh = -30 <= now - sent <= MAX_MESSAGE_AGE
-        text = message.get("text")
-        command = text.split(maxsplit=1)[0] if isinstance(text, str) and text.strip() else ""
-        if (command == "/stop" or text == STOP_BUTTON) and sent <= now + 30:
+        body = message.get("text")
+        command = body.split(maxsplit=1)[0] if isinstance(body, str) and body.strip() else ""
+        if (command == "/stop" or body in _buttons("stop_button")) and sent <= now + 30:
             self.store.remove(chat)
             self.pending.pop(chat, None)
             if fresh:
-                self.start(chat, "Rain watch stopped.\n\n")
+                self.start(chat, lang, text(lang, "watch_stopped") + "\n\n")
             return
         if not fresh:
             if "location" in message and now - sent <= 2 * MAX_MESSAGE_AGE:
-                self.start(chat, "That location message is too old. Share a fresh location if you'd like to retry.\n\n")
+                self.send(chat, text(lang, "stale_location"), keyboard(lang))
             return
         if command in ("/start", "/privacy", "/cancel"):
-            self.start(chat)
-        elif command == "/watch" or text == WATCH_BUTTON:
+            self.start(chat, lang)
+        elif command == "/city" or body in _buttons("city_button"):
+            self.begin_city(chat, lang)
+        elif command == "/watch" or body in _buttons("watch_button"):
             if self.store.get(chat, now):
-                self.send(chat, "Your rain watch is already active. Send /stop to end it.")
+                self.send(chat, text(lang, "watch_already"), keyboard(lang))
                 return
             self.pending.pop(chat, None)
-            if self.send(chat, WATCH_NOTICE, keyboard(watch_setup=True)):
-                self.pending[chat] = now + MAX_MESSAGE_AGE
+            notice = text(lang, "watch_notice", location=button(lang, "watch_location_button"),
+                          stop=button(lang, "stop_button"))
+            if self.send(chat, notice, keyboard(lang, watch_setup=True)):
+                self.pending[chat] = {
+                    "kind": "watch", "created": now, "expires": now + MAX_MESSAGE_AGE,
+                }
         elif "location" in message:
-            self.location(chat, message, sent, now)
-        elif isinstance(text, str):
-            if self.pending.get(chat, 0) > now:
-                self.send(chat, "Share your location to start the watch, or send /cancel to leave setup.")
+            self.location(chat, message, sent, now, lang)
+        elif isinstance(body, str):
+            state = self.pending.get(chat)
+            if body in _buttons("forecast_button"):
+                self.send(chat, text(lang, "location_hint", city=button(lang, "city_button")),
+                          keyboard(lang))
+            elif state and state.get("kind") == "city" and state.get("expires", 0) > now:
+                self.city_search(chat, body, lang)
+            elif state and state.get("kind") == "watch" and state.get("expires", 0) > now:
+                self.send(chat, text(lang, "watch_reminder"), keyboard(lang, watch_setup=True))
             else:
-                self.start(chat)
+                self.start(chat, lang)
 
-    def location(self, chat, message, sent, now):
+    def location(self, chat, message, sent, now, lang):
         location = message["location"]
         try:
             if (not isinstance(location, dict) or "live_period" in location
@@ -152,37 +280,41 @@ class RainBot:
                 raise ValueError
             lat, lon = coordinates(location)
         except ValueError:
-            self.send(chat, "Please share a fresh, one-time location using the keyboard.")
+            self.send(chat, text(lang, "invalid_location"), keyboard(lang))
             return
 
-        pending_until = self.pending.pop(chat, 0)
-        # A location sent before the watch request cannot activate it.
-        activate = (pending_until > now and pending_until - MAX_MESSAGE_AGE <= sent
+        state = self.pending.pop(chat, None)
+        # Only a location sent after the explicit watch request can activate it.
+        activate = (state is not None and state.get("kind") == "watch"
+                    and state.get("expires", 0) > now
+                    and state.get("created", now + 1) <= sent
                     and self.store.get(chat, now) is None)
-        watch = Watch(chat, lat, lon, now + WATCH_LENGTH) if activate else None
+        watch = Watch(chat, lat, lon, now + WATCH_LENGTH, language=lang) if activate else None
         if watch:
             self.store.save(watch)
         try:
-            zone, periods = self.forecast(lat, lon, now)
+            report = self.forecast(lat, lon, now)
         except ServiceError:
-            if watch:
-                self.start(chat, "Rain watch is on for 12 hours. The forecast is temporarily unavailable.\n\n")
-            else:
-                self.start(chat, UNAVAILABLE + "\n\n")
+            message_text = (text(lang, "watch_started_unavailable") if watch
+                            else text(lang, "forecast_unavailable"))
+            self.send(chat, message_text, keyboard(lang))
             return
 
-        result = forecast_message(zone, periods, now)
+        result = forecast_message(report, now, lang)
         if watch:
-            watch.update(periods, now)
+            watch.update(report.watch_periods, now)
             self.store.save(watch)
-            self.start(chat, result + f"\n\nRain watch is on until {local_time(watch.expires, zone)} local time.\n\n")
-        else:
-            self.send(chat, result)
+            result += "\n\n" + text(lang, "watch_started",
+                                     until=local_time(watch.expires, report.zone, lang))
+        self.send(chat, result, keyboard(lang))
 
     def tick(self):
         now = self.now()
         self.store.purge(now)
-        self.pending = {chat: until for chat, until in self.pending.items() if until > now}
+        self.pending = {
+            chat: state for chat, state in self.pending.items()
+            if state.get("expires", 0) > now
+        }
         if not self.due and now >= self.next_scan:
             self.due.extend(self.store.active_ids(now))
             self.next_scan = now + CHECK_INTERVAL
@@ -193,7 +325,7 @@ class RainBot:
         if watch is None:
             return
         try:
-            zone, periods = self.forecast(watch.lat, watch.lon, now)
+            report = self.forecast(watch.lat, watch.lon, now)
         except ServiceError:
             self.store.purge(self.now())
             return
@@ -202,12 +334,12 @@ class RainBot:
             self.store.remove(watch.chat)
             return
 
-        periods = [(start, end) for start, end in periods if end > checked]
+        periods = [(start, end) for start, end in report.watch_periods if end > checked]
         alert = watch.update(periods, checked)
         # Commit before sending so a restart or uncertain delivery cannot replay it.
         self.store.save(watch)
         if alert and self.now() < watch.expires:
-            self.send(watch.chat, forecast_message(zone, periods, checked, alert=True))
+            self.send(watch.chat, watch_alert_message(report.zone, periods, checked, watch.language))
 
 
 def poll_once(bot, offset):
@@ -234,8 +366,8 @@ def poll(bot):
 def main():
     if sys.argv[1:] == ["--smoke"]:
         now = int(time.time())
-        zone, periods = get_forecast(52.52, 13.41, now)
-        print(forecast_message(zone, periods, now))
+        report = get_forecast(52.52, 13.41, now)
+        print(forecast_message(report, now, "en"))
         return 0
 
     token = os.environ.get("RAIN_STAGING_BOT_TOKEN")
