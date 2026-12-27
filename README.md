@@ -40,9 +40,11 @@ Forecasts are adapted from [Open-Meteo](https://open-meteo.com/) ([CC BY 4.0](ht
 Use Python 3.10+ on a Unix-like system with the IANA time-zone database available. On Windows, run inside WSL; native Windows is not supported. No third-party Python packages or paid services are required.
 
 ```sh
-python3 -B -m unittest discover -v
+python3 -B check.py
 python3 -B bot.py --smoke
 ```
+
+`check.py` is the same verification CI runs on every pull request: it preflights the environment (Python 3.10+, POSIX file locking, IANA time zones), audits every module against the standard-library-only promise, syntax-checks all files, then runs `python -B -m unittest discover -v`. The suite can still be run alone with `python3 -B -m unittest discover -v`. See CONTRIBUTING.md.
 
 The smoke command uses the public sample point 52.52, 13.41 in Berlin and requires only forecast API access. Tests use a fake clock, Telegram transport, geocoder and forecast endpoint; they cover language fallback, legacy buttons, no-storage one-time requests, same-named cities, stale callbacks, precipitation types, incomplete data, local-day/DST boundaries and explicit watch consent.
 

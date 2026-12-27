@@ -20,5 +20,5 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      # Standard library only; tests fake the clock and all network endpoints.
-      - run: python -B -m unittest discover -v
+      # One entrypoint, run identically by contributors and CI (see check.py).
+      - run: python -B check.py
