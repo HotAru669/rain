@@ -1,6 +1,9 @@
+import contextlib
+import io
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import check
 
@@ -61,6 +64,53 @@ class CompileCheck(unittest.TestCase):
         problems = check.compile_problems([path])
         self.assertEqual(len(problems), 1)
         self.assertIn("broken.py", problems[0])
+        self.assertIn("SyntaxError", problems[0])
+        self.assertIn("line 1", problems[0])
+
+    def test_invalid_utf8_is_reported(self):
+        path = Path(self.temp.name) / "latin.py"
+        path.write_bytes(b"s = 'caf\xe9'\n")
+        problems = check.compile_problems([path])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("latin.py", problems[0])
+        self.assertIn("UnicodeDecodeError", problems[0])
+
+
+class FailureDiagnostics(unittest.TestCase):
+    """End-to-end: an unparsable file must produce a [FAIL] line, not a traceback."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.output = io.StringIO()
+
+    def check_main(self, name, data):
+        (self.root / name).write_bytes(data)
+        with mock.patch.object(check, "ROOT", self.root), contextlib.redirect_stdout(self.output):
+            return check.main()
+
+    def test_syntax_error_fails_with_report(self):
+        code = self.check_main("broken.py", b"def broken(:\n")
+        text = self.output.getvalue()
+        self.assertEqual(code, 1)
+        self.assertIn("[FAIL] syntax (1 files)", text)
+        self.assertIn("broken.py: SyntaxError", text)
+        self.assertIn("standard-library-only imports", text)
+
+    def test_invalid_utf8_fails_with_report(self):
+        code = self.check_main("bad.py", b"x = '\xff\xfe'\n")
+        text = self.output.getvalue()
+        self.assertEqual(code, 1)
+        self.assertIn("[FAIL] syntax (1 files)", text)
+        self.assertIn("bad.py: UnicodeDecodeError", text)
+
+    def test_unparsable_file_is_not_silently_audited(self):
+        code = self.check_main("broken.py", b"import requests\ndef broken(:\n")
+        text = self.output.getvalue()
+        self.assertEqual(code, 1)
+        self.assertIn("[FAIL] standard-library-only imports (1 files)", text)
+        self.assertIn("broken.py: not audited, cannot be parsed", text)
 
 
 class EnvironmentChecks(unittest.TestCase):

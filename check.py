@@ -47,6 +47,19 @@ def python_files():
     return sorted(path for path in ROOT.glob("*.py") if path.is_file())
 
 
+def source_problem(path):
+    """Return a short reason a file cannot be parsed, or None if it can."""
+    try:
+        ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except SyntaxError as error:
+        return "SyntaxError: {}{}".format(error.msg, "" if error.lineno is None else " (line {})".format(error.lineno))
+    except UnicodeDecodeError as error:
+        return "UnicodeDecodeError: {} (byte {})".format(error.reason, error.start)
+    except ValueError as error:  # e.g. a source file with a NUL byte
+        return "ValueError: {}".format(error)
+    return None
+
+
 def imported_modules(path):
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     names = set()
@@ -61,6 +74,10 @@ def imported_modules(path):
 def third_party_imports(files, local_names):
     problems = []
     for path in files:
+        problem = source_problem(path)
+        if problem is not None:
+            problems.append("{}: not audited, cannot be parsed ({})".format(path.name, problem))
+            continue
         for name in sorted(imported_modules(path)):
             if name not in sys.stdlib_module_names and name not in local_names:
                 problems.append("{}: {} is not in the standard library".format(path.name, name))
@@ -70,10 +87,9 @@ def third_party_imports(files, local_names):
 def compile_problems(files):
     problems = []
     for path in files:
-        try:
-            compile(path.read_text(encoding="utf-8"), str(path), "exec")
-        except SyntaxError as error:
-            problems.append("{}: {}".format(path.name, error))
+        problem = source_problem(path)
+        if problem is not None:
+            problems.append("{}: {}".format(path.name, problem))
     return problems
 
 
